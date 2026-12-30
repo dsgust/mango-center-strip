@@ -1,0 +1,692 @@
+diff --git a/docs/window-management/layouts.md b/docs/window-management/layouts.md
+index 01a59ae8..f4a442d6 100644
+--- a/docs/window-management/layouts.md
++++ b/docs/window-management/layouts.md
+@@ -21,6 +21,7 @@ mangowm supports a variety of layouts that can be assigned per tag.
+ - `dwindle`
+ - `fair`
+ - `vertical_fair`
++- `center_strip`
+ 
+ ---
+ 
+@@ -158,6 +159,46 @@ deck_tab_mode=1
+ 
+ ---
+ 
++## center_strip Layout
++
++A tiling layout built around a centered main area and a top strip for auxiliary windows (`layout_name:center_strip`, layout symbol `CS`). Designed with large monitors in mind.
++
++The name reflects the geometry at each window count:
++- One window: centered at 70% width and 75% height (a single centered frame, not maximized).
++- Two windows: share 70% of the screen height side by side (50/50 by default), centered vertically (15% margin above and below).
++- Three windows: the main pair fills the lower 70%, with a centered window (50% width by default) in the top 30% strip.
++- Four or more windows: the main pair fills the lower 70%, while the remaining windows share the top 30% strip using per-position weights.
++
++All ratios and weights are stored per tag and monitor:
++
++- `resizewin` (e.g. `SUPER+ALT` + arrow keys) adjusts ratios in fixed `0.05` steps (any non-zero offset applies one step in that direction). When a top-strip window is focused with 4+ windows, horizontal resize adjusts only its weight.
++- Pointer drag resize (`moveresize` with `curresize`, e.g. `SUPER` + right-click) tracks the cursor 1:1. In the top strip with 4+ windows, only the divider to the grabbed neighbor moves, preserving the other windows' sizes.
++- `reset_center_strip` resets all ratios and top-strip weights on the current tag to defaults.
++
++The layout respects the standard gap settings (`gappoh`, `gappov`, `gappih`, `gappiv`) and `smart_gaps` (gaps disabled when only one window is visible).
++
++```ini
++# Use center_strip for all tags
++tag_rule=id:*,layout_name:center_strip
++
++# Or switch to it with a keybinding
++bind=SUPER,t,setlayout,center_strip
++
++# Keyboard ratio adjustments
++bind=SUPER+ALT,Left,resizewin,-50,+0
++bind=SUPER+ALT,Right,resizewin,+50,+0
++bind=SUPER+ALT,Up,resizewin,+0,-50
++bind=SUPER+ALT,Down,resizewin,+0,+50
++
++# Reset ratios on current tag to defaults
++bind=SUPER+ALT,0,reset_center_strip,
++
++# 1:1 cursor-anchored drag resize
++mousebind=SUPER,btn_right,moveresize,curresize
++```
++
++---
++
+ ## Switching Layouts
+ | Setting | Default | Description |
+ | :--- | :--- | :--- |
+diff --git a/include/mango/dispatch/bind.h b/include/mango/dispatch/bind.h
+index 9366193c..c43e184b 100644
+--- a/include/mango/dispatch/bind.h
++++ b/include/mango/dispatch/bind.h
+@@ -76,6 +76,7 @@ int32_t set_key_mode(const Arg *arg);
+ int32_t switch_keyboard_layout(const Arg *arg);
+ int32_t set_layout(const Arg *arg);
+ int32_t switch_layout(const Arg *arg);
++int32_t reset_center_strip(const Arg *arg);
+ int32_t set_master_factor(const Arg *arg);
+ int32_t quit(const Arg *arg);
+ int32_t move_resize(const Arg *arg);
+diff --git a/include/mango/layout/center_strip.h b/include/mango/layout/center_strip.h
+new file mode 100644
+index 00000000..e6301a8b
+--- /dev/null
++++ b/include/mango/layout/center_strip.h
+@@ -0,0 +1,25 @@
++#ifndef __CENTER_STRIP_H__
++#define __CENTER_STRIP_H__
++
++#include "mango/common/types.h"
++#include <stdbool.h>
++#include <stdint.h>
++
++/*
++ * center_strip - a tiling layout built around a centered main area and a
++ * top strip for auxiliary windows.
++ *
++ * One window is centered at 70% x 75%.
++ * Two windows share 70% of the height side by side (50/50), centered vertically.
++ * Three windows place the main pair in the lower 70% with one centered window
++ * (50% width) in the top 30% strip.
++ * Four or more windows distribute the top 30% strip using per-position weights.
++ */
++void center_strip(Monitor *m);
++
++void resize_tile_center_strip(Client *gc, bool isdrag, int32_t offsetx,
++						  int32_t offsety);
++
++void center_strip_reset_state(Monitor *m);
++
++#endif
+diff --git a/include/mango/layout/layout.h b/include/mango/layout/layout.h
+index 235bc74e..c4f9425a 100644
+--- a/include/mango/layout/layout.h
++++ b/include/mango/layout/layout.h
+@@ -4,6 +4,7 @@
+ #include "mango/common/types.h"
+ #include "mango/layout/dwindle.h"
+ #include "mango/layout/horizontal.h"
++#include "mango/layout/center_strip.h"
+ #include "mango/layout/overview.h"
+ #include "mango/layout/scroll.h"
+ #include "mango/layout/tag_ratio.h"
+@@ -36,8 +37,9 @@ enum {
+ 	DWINDLE,
+ 	FAIR,
+ 	VERTICAL_FAIR,
++	CENTER_STRIP,
+ };
+ 
+-extern Layout layouts[14];
++extern Layout layouts[15];
+ 
+ #endif
+diff --git a/include/mango/manage/monitor.h b/include/mango/manage/monitor.h
+index a4111f61..e5d15967 100644
+--- a/include/mango/manage/monitor.h
++++ b/include/mango/manage/monitor.h
+@@ -112,6 +112,12 @@ struct Pertag {
+ 	uint32_t curtag, prevtag;
+ 	int32_t nmasters[PERTAG_SLOTS];
+ 	float mfacts[PERTAG_SLOTS];
++	float center_strip_main_ratio[PERTAG_SLOTS];
++	float center_strip_split_ratio[PERTAG_SLOTS];
++	float center_strip_single_w[PERTAG_SLOTS];
++	float center_strip_single_h[PERTAG_SLOTS];
++	float center_strip_top3_ratio[PERTAG_SLOTS];
++	float center_strip_top_weights[PERTAG_SLOTS][PERTAG_SLOTS];
+ 	int32_t no_hide[PERTAG_SLOTS];
+ 	int32_t no_render_border[PERTAG_SLOTS];
+ 	int32_t open_as_floating[PERTAG_SLOTS];
+diff --git a/src/config/binding_parse.c b/src/config/binding_parse.c
+index 8d3cebdf..e51cffcb 100644
+--- a/src/config/binding_parse.c
++++ b/src/config/binding_parse.c
+@@ -837,6 +837,8 @@ FuncType parse_func_name(char *func_name, Arg *arg, char *arg_value,
+ 		(*arg).v = strdup(arg_value);
+ 	} else if (strcmp(func_name, "switch_layout") == 0) {
+ 		func = switch_layout;
++	} else if (strcmp(func_name, "reset_center_strip") == 0) {
++		func = reset_center_strip;
+ 	} else if (strcmp(func_name, "togglefloating") == 0) {
+ 		func = toggle_floating;
+ 	} else if (strcmp(func_name, "togglefullscreen") == 0) {
+diff --git a/src/dispatch/bind.c b/src/dispatch/bind.c
+index a93cc0f5..38496dea 100644
+--- a/src/dispatch/bind.c
++++ b/src/dispatch/bind.c
+@@ -1477,8 +1477,15 @@ int32_t switch_keyboard_layout(const Arg *arg) {
+ 	return 0;
+ }
+ 
+-int32_t switch_layout(const Arg *arg) {
++int32_t reset_center_strip(const Arg *arg) {
++	(void)arg;
++	if (!server.selected_monitor)
++		return 0;
++	center_strip_reset_state(server.selected_monitor);
++	return 0;
++}
+ 
++int32_t switch_layout(const Arg *arg) {
+ 	int32_t jk, ji;
+ 	char *target_layout_name = NULL;
+ 	uint32_t len;
+diff --git a/src/layout/arrange.c b/src/layout/arrange.c
+index e9c9fb76..2b63791e 100644
+--- a/src/layout/arrange.c
++++ b/src/layout/arrange.c
+@@ -6,6 +6,7 @@
+ #include "mango/ipc/ipc.h"
+ #include "mango/layout/dwindle.h"
+ #include "mango/layout/layout.h"
++#include "mango/layout/center_strip.h"
+ #include "mango/layout/scroll.h"
+ #include "mango/layout/tag_ratio.h"
+ #include "mango/layout/vertical.h"
+@@ -1034,6 +1035,8 @@ void resize_tile_client(Client *gc, bool isdrag, int32_t offsetx,
+ 		resize_tile_scroller(gc, isdrag, offsetx, offsety, true);
+ 	} else if (current_layout->id == DWINDLE) {
+ 		resize_tile_dwindle(gc, isdrag, offsetx, offsety, true);
++	} else if (current_layout->id == CENTER_STRIP) {
++		resize_tile_center_strip(gc, isdrag, offsetx, offsety);
+ 	} else if (current_layout->id == GRID ||
+ 			   current_layout->id == VERTICAL_GRID ||
+ 			   current_layout->id == FAIR ||
+@@ -1414,6 +1417,7 @@ Layout layouts[] = {
+ 	{"DW", dwindle, "dwindle", DWINDLE},
+ 	{"F", fair, "fair", FAIR},
+ 	{"VF", vertical_fair, "vertical_fair", VERTICAL_FAIR},
++	{"CS", center_strip, "center_strip", CENTER_STRIP},
+ };
+ 
+ bool special_handle_empty_view(Monitor *m, bool from_view) {
+diff --git a/src/layout/center_strip.c b/src/layout/center_strip.c
+new file mode 100644
+index 00000000..685b1223
+--- /dev/null
++++ b/src/layout/center_strip.c
+@@ -0,0 +1,478 @@
++#include "mango/layout/center_strip.h"
++#include "mango/common/server.h"
++#include "mango/layout/arrange.h"
++#include "mango/manage/client.h"
++#include "mango/manage/monitor.h"
++#include <math.h>
++#include <string.h>
++#include <wlr/types/wlr_cursor.h>
++
++/*
++ * center_strip - a tiling layout with a centered main area and a top strip.
++ *
++ * With one window the layout shows a single centered frame (70% x 75%); with
++ * two windows a vertically centered pair. From three windows upward the pair
++ * anchors the lower 70% of the screen while extra windows fill the top strip.
++ * Designed with large monitors in mind.
++ */
++
++#define CENTER_STRIP_MAIN_RATIO 0.70f
++#define CENTER_STRIP_SPLIT_RATIO 0.50f
++#define CENTER_STRIP_SINGLE_W 0.70f
++#define CENTER_STRIP_SINGLE_H 0.75f
++#define CENTER_STRIP_TOP3_RATIO 0.50f
++
++/* Fixed ratio step applied by keyboard (resizewin) resizing. */
++#define CENTER_STRIP_KEY_STEP 0.05f
++
++#define CENTER_STRIP_MIN_MAIN 0.30f
++#define CENTER_STRIP_MAX_MAIN 0.85f
++#define CENTER_STRIP_MIN_SPLIT 0.20f
++#define CENTER_STRIP_MAX_SPLIT 0.80f
++#define CENTER_STRIP_MIN_SINGLE 0.25f
++#define CENTER_STRIP_MAX_SINGLE 1.0f
++#define CENTER_STRIP_MIN_TOP3 0.20f
++#define CENTER_STRIP_MAX_TOP3 1.0f
++#define CENTER_STRIP_MIN_TOP_WEIGHT 0.2f
++#define CENTER_STRIP_MAX_TOP_WEIGHT 4.0f
++
++typedef struct {
++	float main_ratio;
++	float split_ratio;
++	float single_w;
++	float single_h;
++	float top3_ratio;
++} CenterStripTagState;
++
++static float center_strip_clampf(float v, float lo, float hi) {
++	if (v < lo)
++		return lo;
++	if (v > hi)
++		return hi;
++	return v;
++}
++
++static CenterStripTagState center_strip_tag_state(const Monitor *m, uint32_t tag) {
++	const struct Pertag *p = m->pertag;
++	CenterStripTagState st;
++
++	st.main_ratio = p->center_strip_main_ratio[tag] > 0.0f
++						? p->center_strip_main_ratio[tag]
++						: CENTER_STRIP_MAIN_RATIO;
++	st.split_ratio = p->center_strip_split_ratio[tag] > 0.0f
++						 ? p->center_strip_split_ratio[tag]
++						 : CENTER_STRIP_SPLIT_RATIO;
++	st.single_w = p->center_strip_single_w[tag] > 0.0f
++					  ? p->center_strip_single_w[tag]
++					  : CENTER_STRIP_SINGLE_W;
++	st.single_h = p->center_strip_single_h[tag] > 0.0f
++					  ? p->center_strip_single_h[tag]
++					  : CENTER_STRIP_SINGLE_H;
++	st.top3_ratio = p->center_strip_top3_ratio[tag] > 0.0f
++						? p->center_strip_top3_ratio[tag]
++						: CENTER_STRIP_TOP3_RATIO;
++
++	return st;
++}
++
++static void center_strip_store_tag_state(Monitor *m, uint32_t tag,
++									 const CenterStripTagState *st) {
++	m->pertag->center_strip_main_ratio[tag] = st->main_ratio;
++	m->pertag->center_strip_split_ratio[tag] = st->split_ratio;
++	m->pertag->center_strip_single_w[tag] = st->single_w;
++	m->pertag->center_strip_single_h[tag] = st->single_h;
++	m->pertag->center_strip_top3_ratio[tag] = st->top3_ratio;
++}
++
++static float center_strip_top_weight(const Monitor *m, uint32_t tag, int32_t idx) {
++	if (idx < 0 || idx >= PERTAG_SLOTS)
++		return 1.0f;
++	float w = m->pertag->center_strip_top_weights[tag][idx];
++	return w > 0.0f ? w : 1.0f;
++}
++
++static struct wlr_box center_strip_single_box(const struct wlr_box *area,
++										  const CenterStripTagState *st) {
++	int32_t win_w = (int32_t)floorf(area->width * st->single_w);
++	int32_t win_h = (int32_t)floorf(area->height * st->single_h);
++
++	return (struct wlr_box){
++		.x = area->x + (area->width - win_w) / 2,
++		.y = area->y + (area->height - win_h) / 2,
++		.width = win_w,
++		.height = win_h,
++	};
++}
++
++void center_strip(Monitor *m) {
++	Client *c = NULL;
++	int32_t n = m->visible_fake_tiling_clients;
++	if (n == 0)
++		return;
++
++	uint32_t tag = get_mon_curtag(m);
++	CenterStripTagState st = center_strip_tag_state(m, tag);
++
++	int32_t ie = server.enable_gaps ? 1 : 0;
++	int32_t gappoh = ie ? m->gappoh : 0;
++	int32_t gappov = ie ? m->gappov : 0;
++	int32_t gappih = ie ? m->gappih : 0;
++	int32_t gappiv = ie ? m->gappiv : 0;
++
++	if (config.smartgaps && n == 1) {
++		gappoh = 0;
++		gappov = 0;
++		gappih = 0;
++		gappiv = 0;
++	}
++
++	struct wlr_box area = {
++		.x = m->w.x + gappoh,
++		.y = m->w.y + gappov,
++		.width = m->w.width - 2 * gappoh,
++		.height = m->w.height - 2 * gappov,
++	};
++
++	if (area.width <= 0 || area.height <= 0)
++		return;
++
++	/* One window: centered at 70% x 75%. */
++	if (n == 1) {
++		wl_list_for_each(c, &server.clients, link) {
++			if (!VISIBLEON(c, m) || !ISFAKETILED(c))
++				continue;
++			client_tile_resize(c, center_strip_single_box(&area, &st), 0);
++			return;
++		}
++		return;
++	}
++
++	/* Shared geometry for the two main windows. */
++	int32_t main_h = (int32_t)floorf(area.height * st.main_ratio);
++	if (main_h < 1)
++		main_h = area.height;
++	int32_t top_h = area.height - main_h;
++	int32_t main_y = area.y + ((n == 2) ? top_h / 2 : top_h);
++
++	int32_t avail_w = area.width - gappih;
++	int32_t left_w = (int32_t)floorf(avail_w * st.split_ratio);
++	int32_t right_w = avail_w - left_w;
++	if (left_w <= 0 || right_w <= 0) {
++		left_w = area.width;
++		right_w = 0;
++		gappih = 0;
++		avail_w = area.width;
++	}
++
++	/* Leave room for the gap between the top row and the main row. */
++	int32_t top_window_h = top_h;
++	if (n > 2 && top_h > gappiv)
++		top_window_h = top_h - gappiv;
++
++	/* Per-position weights for the top strip when there are 4+ windows. */
++	int32_t top_count = n - 2;
++	float top_weight_sum = 0.0f;
++	if (n >= 4) {
++		for (int32_t wi = 0; wi < top_count; wi++)
++			top_weight_sum += center_strip_top_weight(m, tag, wi);
++		if (top_weight_sum <= 0.0f)
++			top_weight_sum = 1.0f;
++	}
++
++	int32_t top_gap = gappih;
++	int32_t top_avail = area.width - top_gap * (top_count - 1);
++	if (top_avail < top_count) {
++		top_gap = 0;
++		top_avail = area.width;
++	}
++	int32_t top_x = area.x;
++
++	int32_t i = 0;
++	wl_list_for_each(c, &server.clients, link) {
++		if (!VISIBLEON(c, m) || !ISFAKETILED(c))
++			continue;
++
++		struct wlr_box geo;
++
++		if (i == 0) {
++			geo = (struct wlr_box){
++				.x = area.x,
++				.y = main_y,
++				.width = left_w,
++				.height = main_h,
++			};
++		} else if (i == 1) {
++			geo = (struct wlr_box){
++				.x = area.x + left_w + gappih,
++				.y = main_y,
++				.width = right_w,
++				.height = main_h,
++			};
++		} else if (n == 3) {
++			/* Single window in the top strip: centered, width from top3_ratio. */
++			int32_t top_w = (int32_t)floorf(area.width * st.top3_ratio);
++			geo = (struct wlr_box){
++				.x = area.x + (area.width - top_w) / 2,
++				.y = area.y,
++				.width = top_w,
++				.height = top_window_h,
++			};
++		} else {
++			int32_t idx = i - 2;
++			int32_t top_w;
++			if (idx == top_count - 1) {
++				top_w = area.x + area.width - top_x;
++			} else {
++				top_w = (int32_t)floorf(top_avail *
++										 center_strip_top_weight(m, tag, idx) /
++										 top_weight_sum);
++			}
++
++			geo = (struct wlr_box){
++				.x = top_x,
++				.y = area.y,
++				.width = top_w,
++				.height = top_window_h,
++			};
++			top_x += top_w + top_gap;
++		}
++
++		client_tile_resize(c, geo, 0);
++		i++;
++	}
++}
++
++/*
++ * Ratio adjustment and live border resizing:
++ *   n == 1  -> single_w (horizontal) / single_h (vertical)
++ *   n >= 2  -> main_ratio controls bottom band height; horizontally split_ratio
++ *              for the main windows, top3_ratio for the 3rd window, or per-position
++ *              weights in the top strip for 4+ windows.
++ *
++ * Keyboard resizing (resizewin) applies fixed CENTER_STRIP_KEY_STEP steps.
++ * Pointer drags (moveresize curresize, e.g. SUPER + right-click) anchor at grab
++ * start via server.start_drag_window and track the cursor 1:1.
++ */
++void resize_tile_center_strip(Client *gc, bool isdrag, int32_t offsetx,
++						  int32_t offsety) {
++	static struct {
++		Client *gc;
++		CenterStripTagState st;
++		float top_weights[PERTAG_SLOTS];
++		bool active;
++	} drag_snapshot;
++
++	if (!gc || !gc->mon || gc->isfullscreen || gc->ismaximizescreen)
++		return;
++
++	Monitor *m = gc->mon;
++	if (m->isoverview)
++		return;
++
++	int32_t n = m->visible_fake_tiling_clients;
++	if (n <= 0)
++		return;
++
++	uint32_t tag = get_mon_curtag(m);
++
++	/* Index of the focused client among the visible tiled clients
++	 * (0-based; top-row windows start at index 2). */
++	int32_t idx = -1;
++	int32_t i = 0;
++	Client *c = NULL;
++	wl_list_for_each(c, &server.clients, link) {
++		if (!VISIBLEON(c, m) || !ISFAKETILED(c))
++			continue;
++		if (c == gc)
++			idx = i;
++		i++;
++	}
++	if (idx < 0)
++		return;
++
++	CenterStripTagState st = center_strip_tag_state(m, tag);
++
++	if (isdrag && !server.start_drag_window) {
++		server.drag_begin_cursor_x = server.cursor->x;
++		server.drag_begin_cursor_y = server.cursor->y;
++		server.start_drag_window = true;
++
++		gc->cursor_in_left_half =
++			server.cursor->x < gc->geom.x + gc->geom.width / 2;
++		gc->cursor_in_upper_half =
++			server.cursor->y < gc->geom.y + gc->geom.height / 2;
++
++		drag_snapshot.gc = gc;
++		drag_snapshot.st = st;
++		for (int32_t wi = 0; wi < PERTAG_SLOTS; wi++)
++			drag_snapshot.top_weights[wi] = center_strip_top_weight(m, tag, wi);
++		drag_snapshot.active = true;
++		return;
++	}
++
++	float dsplit = 0.0f, dmain = 0.0f;
++	if (isdrag) {
++		if (!drag_snapshot.active || drag_snapshot.gc != gc)
++			return;
++
++		offsetx = (int32_t)(server.cursor->x - server.drag_begin_cursor_x);
++		offsety = (int32_t)(server.cursor->y - server.drag_begin_cursor_y);
++
++		st = drag_snapshot.st;
++		memcpy(m->pertag->center_strip_top_weights[tag],
++			   drag_snapshot.top_weights,
++			   sizeof(drag_snapshot.top_weights));
++
++		int32_t ie = server.enable_gaps ? 1 : 0;
++		int32_t gappoh = ie ? m->gappoh : 0;
++		int32_t gappov = ie ? m->gappov : 0;
++		int32_t gappih = ie ? m->gappih : 0;
++		if (config.smartgaps && n == 1) {
++			gappoh = 0;
++			gappov = 0;
++			gappih = 0;
++		}
++		int32_t area_w = m->w.width - 2 * gappoh;
++		int32_t area_h = m->w.height - 2 * gappov;
++		int32_t avail_w = area_w - gappih;
++		if (area_w <= 0 || area_h <= 0)
++			return;
++		if (avail_w <= 0)
++			avail_w = area_w;
++
++		if (n == 1) {
++			dsplit = (gc->cursor_in_left_half ? -2.0f : 2.0f) *
++					 (float)offsetx / (float)area_w;
++			dmain = (gc->cursor_in_upper_half ? -2.0f : 2.0f) *
++					(float)offsety / (float)area_h;
++		} else if (n == 2) {
++			dsplit = (float)offsetx / (float)avail_w;
++			dmain = (gc->cursor_in_upper_half ? -2.0f : 2.0f) *
++					(float)offsety / (float)area_h;
++		} else {
++			dmain = -(float)offsety / (float)area_h;
++			if (idx < 2) {
++				dsplit = (float)offsetx / (float)avail_w;
++			} else if (n == 3) {
++				dsplit = (gc->cursor_in_left_half ? -2.0f : 2.0f) *
++						 (float)offsetx / (float)area_w;
++			} else {
++				/* Top row (n >= 4): shift only the grabbed divider between
++				 * this window and its neighbor, preserving their sum. */
++				int32_t top_count = n - 2;
++				int32_t wi = idx - 2;
++				int32_t adj_wi;
++				float sign;
++				if (wi == 0) {
++					adj_wi = wi + 1;
++					sign = 1.0f;
++				} else if (wi == top_count - 1) {
++					adj_wi = wi - 1;
++					sign = -1.0f;
++				} else if (gc->cursor_in_left_half) {
++					adj_wi = wi - 1;
++					sign = -1.0f;
++				} else {
++					adj_wi = wi + 1;
++					sign = 1.0f;
++				}
++
++				int32_t top_avail = area_w - gappih * (top_count - 1);
++				if (top_avail < top_count)
++					top_avail = area_w;
++
++				float top_weight_sum = 0.0f;
++				for (int32_t k = 0; k < top_count; k++)
++					top_weight_sum += (k < PERTAG_SLOTS)
++										  ? drag_snapshot.top_weights[k]
++										  : 1.0f;
++				if (top_weight_sum <= 0.0f)
++					top_weight_sum = 1.0f;
++
++				if (wi >= 0 && wi < PERTAG_SLOTS && adj_wi >= 0 &&
++					adj_wi < PERTAG_SLOTS) {
++					float w_cur = drag_snapshot.top_weights[wi];
++					float w_adj = drag_snapshot.top_weights[adj_wi];
++					float delta = sign * ((float)offsetx / (float)top_avail) *
++								  top_weight_sum;
++					if (w_cur + delta < CENTER_STRIP_MIN_TOP_WEIGHT)
++						delta = CENTER_STRIP_MIN_TOP_WEIGHT - w_cur;
++					if (w_cur + delta > CENTER_STRIP_MAX_TOP_WEIGHT)
++						delta = CENTER_STRIP_MAX_TOP_WEIGHT - w_cur;
++					if (w_adj - delta < CENTER_STRIP_MIN_TOP_WEIGHT)
++						delta = w_adj - CENTER_STRIP_MIN_TOP_WEIGHT;
++					if (w_adj - delta > CENTER_STRIP_MAX_TOP_WEIGHT)
++						delta = w_adj - CENTER_STRIP_MAX_TOP_WEIGHT;
++
++					m->pertag->center_strip_top_weights[tag][wi] = w_cur + delta;
++					m->pertag->center_strip_top_weights[tag][adj_wi] =
++						w_adj - delta;
++				}
++			}
++		}
++	} else {
++		drag_snapshot.active = false;
++		if (offsetx != 0)
++			dsplit =
++				(offsetx > 0 ? CENTER_STRIP_KEY_STEP : -CENTER_STRIP_KEY_STEP);
++		if (offsety != 0)
++			dmain =
++				(offsety < 0 ? CENTER_STRIP_KEY_STEP : -CENTER_STRIP_KEY_STEP);
++	}
++
++	/* Vertical ratio: single-window height for n == 1, else main band ratio. */
++	if (n == 1) {
++		st.single_h = center_strip_clampf(st.single_h + dmain,
++									  CENTER_STRIP_MIN_SINGLE,
++									  CENTER_STRIP_MAX_SINGLE);
++	} else {
++		st.main_ratio = center_strip_clampf(st.main_ratio + dmain,
++										CENTER_STRIP_MIN_MAIN,
++										CENTER_STRIP_MAX_MAIN);
++	}
++
++	/* Horizontal ratio: split, top-strip width, or top window weight. */
++	if (n == 1) {
++		st.single_w = center_strip_clampf(st.single_w + dsplit,
++									  CENTER_STRIP_MIN_SINGLE,
++									  CENTER_STRIP_MAX_SINGLE);
++	} else if (idx >= 2 && n == 3) {
++		st.top3_ratio = center_strip_clampf(st.top3_ratio + dsplit,
++										CENTER_STRIP_MIN_TOP3,
++										CENTER_STRIP_MAX_TOP3);
++	} else if (!isdrag && idx >= 2 && n >= 4) {
++		int32_t wi = idx - 2;
++		if (wi >= 0 && wi < PERTAG_SLOTS) {
++			float w = center_strip_top_weight(m, tag, wi) + dsplit;
++			m->pertag->center_strip_top_weights[tag][wi] = center_strip_clampf(
++				w, CENTER_STRIP_MIN_TOP_WEIGHT, CENTER_STRIP_MAX_TOP_WEIGHT);
++		}
++	} else if (idx < 2) {
++		st.split_ratio = center_strip_clampf(st.split_ratio + dsplit,
++										 CENTER_STRIP_MIN_SPLIT,
++										 CENTER_STRIP_MAX_SPLIT);
++	}
++
++	center_strip_store_tag_state(m, tag, &st);
++	arrange(m, false, false);
++}
++
++/* Reset all ratios and top-row weights on the current tag to defaults. */
++void center_strip_reset_state(Monitor *m) {
++	if (!m || !m->pertag)
++		return;
++
++	uint32_t tag = get_mon_curtag(m);
++	CenterStripTagState st = {
++		.main_ratio = CENTER_STRIP_MAIN_RATIO,
++		.split_ratio = CENTER_STRIP_SPLIT_RATIO,
++		.single_w = CENTER_STRIP_SINGLE_W,
++		.single_h = CENTER_STRIP_SINGLE_H,
++		.top3_ratio = CENTER_STRIP_TOP3_RATIO,
++	};
++
++	memset(m->pertag->center_strip_top_weights[tag], 0,
++		   sizeof(m->pertag->center_strip_top_weights[tag]));
++	center_strip_store_tag_state(m, tag, &st);
++	arrange(m, false, false);
++}
+-- 
+2.56.1
+
